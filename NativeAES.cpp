@@ -21,19 +21,46 @@ volatile uint32_t native_aes_unsupported_key = 0;
 volatile uint32_t native_aes_last_unsupported_selector = 0;
 volatile uint32_t native_aes_nonce_key_uses = 0;
 volatile uint32_t native_aes_fairplay_key_uses = 0;
+// Uses of the FairPlay Streaming key 0x89c, local UID-derived hardware selectors, and the key length of the last refused request.
+volatile uint32_t native_aes_fairplay_89c_uses = 0;
+volatile uint32_t native_aes_local_hw_key_uses = 0;
+volatile uint32_t native_aes_last_unsupported_bits = 0;
+// Questions to isKeySupported(): a caller that asks first and gets "no" never sends the request, so the refused ones and the last
+// refused selector are kept here. Malformed requests (no buffers, a length that is not whole blocks, a key length other than
+// 128/192/256 bits, a range outside the buffers) are refused before the selector is read and are counted apart.
+volatile uint32_t native_aes_key_queries = 0;
+volatile uint32_t native_aes_refused_queries = 0;
+volatile uint32_t native_aes_last_refused_query = 0;
+volatile uint32_t native_aes_bad_requests = 0;
 // The bytes of the completed requests and the time spent in them (mach_absolute_time ticks), for a board's log: together with
 // native_aes_completed they show whether anything sends bulk data through this provider and at what rate it is served.
 volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
+
+// Optional board / AKS hooks (weak defaults so SoftwareAES links standalone without AppleKeyStoreState,
+// while strong definitions in AppleKeyStoreState or board packages override them at link time).
+__attribute__((weak)) bool native_aks_state_enabled(void) { return false; }
+__attribute__((weak)) size_t native_aks_device_id(uint8_t *, size_t) { return 0; }
+__attribute__((weak)) int native_aes_local_hardware_selectors(void) { return -1; }
 }
 
 // Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
-// local state wrapping for /private/var/db/adi and /private/var/db/fpsd). On Apple hardware both descend from per-device UID1 (parent
+// local state wrapping for /private/var/db/adi and /private/var/db/fpsd; 0x89c: FairPlay Streaming, asked for when Music builds the
+// server playback context of a protected track). On Apple hardware they descend from per-device UID1 (parent
 // 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
-// /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys
-// stay unsupported and record native_aes_last_unsupported_selector.
-enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
+// /chosen/unique-chip-id (or persistent AKS native_aks_device_id when unique-chip-id is absent). Shared GID selectors (such as
+// 0x8a1, parent 1001) and raw hardware keys stay unsupported by default and record native_aes_last_unsupported_selector, unless
+// broad local UID-derived hardware selector emulation is explicitly enabled via native_aes_local_hardware_selectors() or
+// /chosen/fairplay-local-selectors.
+enum : uint32_t {
+  kFairPlayLocalKeySelector = 0x899,
+  kFairPlayStreamingKeySelector = 0x89c,
+  kNonceEntangleSelector = 0x8a4,
+};
 static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
+static const char kFairPlayStreamingKeyLabel[] = "UniXNU software AES key 0x89c";
 static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
+static bool gInKnownAnswerTest = false;
+
 static bool readUniqueChipId(uint64_t *chipOut)
 {
   uint64_t chip = 0;
@@ -46,21 +73,134 @@ static bool readUniqueChipId(uint64_t *chipOut)
   if (chipOut) *chipOut = chip;
   return true;
 }
-static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)
+
+static bool readAksDeviceId(uint8_t out[32])
+{
+  if (!native_aks_state_enabled()) return false;
+  uint8_t tmp[32] = {};
+  const size_t got = native_aks_device_id(tmp, sizeof(tmp));
+  bool nonZero = false;
+  if (got == sizeof(tmp)) {
+    for (size_t i = 0; i < sizeof(tmp); ++i) {
+      if (tmp[i] != 0) {
+        nonZero = true;
+        break;
+      }
+    }
+  }
+  if (nonZero && out) memcpy(out, tmp, sizeof(tmp));
+  cc_clear(sizeof(tmp), tmp);
+  return nonZero;
+}
+
+static bool hasDeviceIdentity()
+{
+  return readUniqueChipId(nullptr) || readAksDeviceId(nullptr);
+}
+
+static bool readChosenFlag(const char *name)
+{
+  bool enabled = false;
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    if (OSData *data = OSDynamicCast(OSData, chosen->getProperty(name))) {
+      const unsigned char *bytes = static_cast<const unsigned char *>(data->getBytesNoCopy());
+      const size_t len = data->getLength();
+      for (size_t i = 0; i < len; ++i) {
+        if (bytes[i] != 0) {
+          enabled = true;
+          break;
+        }
+      }
+    }
+    chosen->release();
+  }
+  return enabled;
+}
+
+static bool localHardwareSelectorsEnabled()
+{
+  if (gInKnownAnswerTest) return false;
+  int mode = native_aes_local_hardware_selectors();
+  if (mode >= 0) return mode > 0;
+  return readChosenFlag("fairplay-local-selectors");
+}
+
+static bool isLocalHardwareSelector(unsigned sel)
+{
+  return sel == 1000U || sel == 1001U || sel == 2000U || sel == 2001U ||
+         sel == 3000U || (sel >= 2100U && sel <= 2999U) ||
+         (sel >= 3100U && sel <= 3103U) || (sel >= 4000U && sel <= 4004U);
+}
+
+// The first bits/8 bytes of SHA-256(label || chip ID) (or SHA-256(label || aksId) if chip ID is absent):
+// 128 bits for 0x899 and 0x8a4, 128 or 256 for 0x89c.
+static bool derivedDeviceKey(const char *label, size_t labelBytes, unsigned bits, IOAESKeyData *out)
 {
   uint64_t chip = 0;
-  if (!readUniqueChipId(&chip)) return false;
+  uint8_t aksId[32] = {};
+  const bool haveChip = readUniqueChipId(&chip);
+  const bool haveAks = !haveChip && readAksDeviceId(aksId);
+  if (!haveChip && !haveAks) {
+    cc_clear(sizeof(aksId), aksId);
+    cc_clear(sizeof(chip), &chip);
+    return false;
+  }
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256_CTX context;
   SHA256_Init(&context);
   SHA256_Update(&context, label, labelBytes);
-  SHA256_Update(&context, &chip, sizeof(chip));
+  if (haveChip) {
+    SHA256_Update(&context, &chip, sizeof(chip));
+  } else {
+    SHA256_Update(&context, aksId, sizeof(aksId));
+  }
   SHA256_Final(digest, &context);
   memset(out, 0, sizeof(*out));
-  out->bits = 128;
-  memcpy(out->bytes, digest, 16);
+  out->bits = bits;
+  memcpy(out->bytes, digest, bits / 8);
   cc_clear(sizeof(digest), digest);
   cc_clear(sizeof(context), &context);
+  cc_clear(sizeof(aksId), aksId);
+  cc_clear(sizeof(chip), &chip);
+  return true;
+}
+
+static bool deriveLocalHardwareKey(unsigned sel, unsigned requestedBits, IOAESKeyData *out)
+{
+  uint8_t aksId[32] = {};
+  uint64_t chip = 0;
+  const bool haveAks = readAksDeviceId(aksId);
+  const bool haveChip = !haveAks && readUniqueChipId(&chip);
+  if (!haveAks && !haveChip) {
+    cc_clear(sizeof(aksId), aksId);
+    cc_clear(sizeof(chip), &chip);
+    return false;
+  }
+  static const char domain[] = "unixnu-xigua-local-aes-v1";
+  const uint8_t selLe[4] = {
+    static_cast<uint8_t>(sel & 0xffU),
+    static_cast<uint8_t>((sel >> 8) & 0xffU),
+    static_cast<uint8_t>((sel >> 16) & 0xffU),
+    static_cast<uint8_t>((sel >> 24) & 0xffU),
+  };
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256_CTX sha;
+  SHA256_Init(&sha);
+  SHA256_Update(&sha, domain, sizeof(domain) - 1);
+  if (haveAks) {
+    SHA256_Update(&sha, aksId, sizeof(aksId));
+  } else {
+    SHA256_Update(&sha, &chip, sizeof(chip));
+  }
+  SHA256_Update(&sha, selLe, sizeof(selLe));
+  SHA256_Final(digest, &sha);
+  memset(out, 0, sizeof(*out));
+  out->bits = requestedBits;
+  memcpy(out->bytes, digest, requestedBits / 8);
+  out->selector = 0;
+  cc_clear(sizeof(digest), digest);
+  cc_clear(sizeof(sha), &sha);
+  cc_clear(sizeof(aksId), aksId);
   cc_clear(sizeof(chip), &chip);
   return true;
 }
@@ -75,12 +215,24 @@ public:
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
   bool isKeySupported(unsigned selector) override {
-    if (selector == 0) return true;
-    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)
-      return readUniqueChipId(nullptr);
-    return false;
+    const unsigned sel = selector & 0x7fffffffU;
+    bool supported = (sel == 0U);
+    if (!supported && hasDeviceIdentity()) {
+      if (selector == kFairPlayLocalKeySelector || selector == kFairPlayStreamingKeySelector ||
+          selector == kNonceEntangleSelector) {
+        supported = true;
+      } else if (localHardwareSelectorsEnabled() && isLocalHardwareSelector(sel)) {
+        supported = true;
+      }
+    }
+    __atomic_fetch_add(&native_aes_key_queries, 1, __ATOMIC_RELAXED);
+    if (!supported) {
+      __atomic_fetch_add(&native_aes_refused_queries, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&native_aes_last_refused_query, selector, __ATOMIC_RELAXED);
+    }
+    return supported;
   }
-  unsigned getSupportedOptions() override { return 1; }
+  unsigned getSupportedOptions() override { return 5U; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
   IOReturn performAES(IOMemoryDescriptor *, IOMemoryDescriptor *, unsigned long long,
@@ -111,7 +263,50 @@ static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
   return result;
 }
 
-// NIST SP800-38A F.2.1/F.2.2, four CBC blocks, then split/in-place decryption.
+static int runAES(const unsigned char *input, unsigned char *output, size_t bytes,
+                  unsigned char iv[16], const IOAESKeyData &key, unsigned op)
+{
+  if (op == IOAESEncrypt || op == IOAESDecrypt) {
+    return cbc(input, output, bytes, iv, key, static_cast<IOAESOperation>(op));
+  }
+  union { aes_encrypt_ctx encrypt; aes_decrypt_ctx decrypt; } context;
+  static const unsigned char zeroIV[16] = {};
+  int result = 0;
+  if (op == 2U) {
+    // AES-ECB Encrypt
+    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_encrypt_cbc(input + off, zeroIV, 1U, output + off, &context.encrypt);
+    }
+  } else if (op == 3U) {
+    // AES-ECB Decrypt
+    result = aes_decrypt_key(key.bytes, key.bits / 8, &context.decrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_decrypt_cbc(input + off, zeroIV, 1U, output + off, &context.decrypt);
+    }
+  } else if (op == 4U || op == 5U) {
+    // AES-CTR
+    unsigned char ks[16];
+    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_encrypt_cbc(iv, zeroIV, 1U, ks, &context.encrypt);
+      if (result) break;
+      for (size_t i = 0; i < 16; ++i) {
+        output[off + i] = static_cast<unsigned char>(input[off + i] ^ ks[i]);
+      }
+      for (int i = 15; i >= 0; --i) {
+        if (++iv[i] != 0) break;
+      }
+    }
+    cc_clear(sizeof(ks), ks);
+  } else {
+    result = -1;
+  }
+  cc_clear(sizeof(context), &context);
+  return result;
+}
+
+// NIST SP800-38A F.2.1/F.2.2 (CBC), F.1.1 (ECB), F.5.1 (CTR), then split/in-place decryption.
 static bool knownAnswerTest(NativeAES *provider)
 {
   const unsigned char input[64] = {
@@ -124,6 +319,11 @@ static bool knownAnswerTest(NativeAES *provider)
     0x50,0x86,0xcb,0x9b,0x50,0x72,0x19,0xee,0x95,0xdb,0x11,0x3a,0x91,0x76,0x78,0xb2,
     0x73,0xbe,0xd6,0xb8,0xe3,0xc1,0x74,0x3b,0x71,0x16,0xe6,0x9e,0x22,0x22,0x95,0x16,
     0x3f,0xf1,0xca,0xa1,0x68,0x1f,0xac,0x09,0x12,0x0e,0xca,0x30,0x75,0x86,0xe1,0xa7};
+  const unsigned char ecbExpected[16] = {
+    0x3a,0xd7,0x7b,0xb4,0x0d,0x7a,0x36,0x60,0xa8,0x9e,0xca,0xf3,0x24,0x66,0xef,0x97};
+  const unsigned char ctrExpected[32] = {
+    0x87,0x4d,0x61,0x91,0xb6,0x20,0xe3,0x26,0x1b,0xef,0x68,0x64,0x99,0x0d,0xb6,0xce,
+    0x98,0x06,0xf6,0x6b,0x79,0x70,0xfd,0xff,0x86,0x17,0x18,0x7b,0xb9,0xff,0xfd,0xff};
   IOAESKeyData key = {128, {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
                            0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c}, 0};
   unsigned char iv[16], output[64];
@@ -134,6 +334,16 @@ static bool knownAnswerTest(NativeAES *provider)
   result = result && !cbc(output, output, 16, iv, key, IOAESDecrypt) &&
            !cbc(output + 16, output + 16, 48, iv, key, IOAESDecrypt) && !memcmp(output, input, 64) &&
            !memcmp(iv, expected + 48, 16);
+  // ECB and CTR KAT checks (NIST SP800-38A F.1.1 & F.5.1)
+  memset(iv, 0, sizeof(iv));
+  result = result && !runAES(input, output, 16, iv, key, 2U) && !memcmp(output, ecbExpected, 16) &&
+           !runAES(output, output, 16, iv, key, 3U) && !memcmp(output, input, 16);
+  const unsigned char ctrInit[16] = {
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff};
+  memcpy(iv, ctrInit, 16);
+  result = result && !runAES(input, output, 32, iv, key, 4U) && !memcmp(output, ctrExpected, 32);
+  memcpy(iv, ctrInit, 16);
+  result = result && !runAES(output, output, 32, iv, key, 5U) && !memcmp(output, input, 32);
   const IOAESKeyData wideKeys[2] = {
     {192, {0x8e,0x73,0xb0,0xf7,0xda,0x0e,0x64,0x52,0xc8,0x10,0xf3,0x2b,0x80,0x90,0x79,0xe5,
            0x62,0xf8,0xea,0xd2,0x52,0x2c,0x6b,0x7b}, 0},
@@ -162,7 +372,7 @@ static bool knownAnswerTest(NativeAES *provider)
     !provider->performAES(source, destination, 64, &publicIV, IOAESEncrypt, &key, 16, 32, callback, &completion) &&
     destination->readBytes(32, output, 64) == 64 && !memcmp(output, expected, 64) &&
     !memcmp(publicIV.bytes, expected + 48, 16) && completion.count == 1 && completion.status == 0;
-  key.selector = 2001; // Original hardware-key selector, deliberately unsupported.
+  key.selector = 2001; // Original hardware-key selector, deliberately unsupported during KAT.
   interface = interface && provider->performAES(source, destination, 64, &publicIV,
     IOAESEncrypt, &key, 16, 32, callback, &completion) == kIOReturnUnsupported && completion.count == 1 &&
     destination->readBytes(32, output, 64) == 64 && !memcmp(output, expected, 64) &&
@@ -189,13 +399,30 @@ bool NativeAES::start(IOService *provider)
 {
   if (!g_crypto_funcs || !g_crypto_funcs->ccaes_cbc_encrypt || !g_crypto_funcs->ccaes_cbc_decrypt ||
       !IOService::start(provider)) return false;
+  gInKnownAnswerTest = true;
   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
+  gInKnownAnswerTest = false;
   if (native_aes_kat_status != 1) return false;
+  // The self test refused selector 2001, asked about it and sent a malformed request on purpose: clear what it left so the
+  // telemetry counts clients only.
   __atomic_store_n(&native_aes_last_unsupported_selector, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_last_unsupported_bits, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_unsupported_key, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_key_queries, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_refused_queries, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_last_refused_query, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_bad_requests, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_local_hw_key_uses, 0, __ATOMIC_RELAXED);
   setProperty("NativeAESSoftwareKeysOnly", true);
   native_aes_registered = 1;
   registerService();
   return true;
+}
+
+static IOReturn badRequest()
+{
+  __atomic_fetch_add(&native_aes_bad_requests, 1, __ATOMIC_RELAXED);
+  return kIOReturnBadArgument;
 }
 
 IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *output,
@@ -203,29 +430,43 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
                               IOAESKeyData *key, unsigned long long inputOffset,
                               unsigned long long outputOffset, IOAESCompletion callback, void *refcon)
 {
-  if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
-      (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
+  if (!input || !output || !key || !bytes || (bytes & 15ULL) ||
+      (key->bits != 128U && key->bits != 192U && key->bits != 256U)) return badRequest();
+  const unsigned op = static_cast<unsigned>(operation);
+  const unsigned rawSel = key->selector;
+  const unsigned sel = rawSel & 0x7fffffffU;
   IOAESKeyData derived = {};
   struct DerivedKeyScrubber {
     IOAESKeyData *data;
     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
   } derivedScrubber{&derived};
-  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {
+  if (rawSel == kNonceEntangleSelector && key->bits == 128U &&
+      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), 128U, &derived)) {
     __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
     key = &derived;
-  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {
+  } else if (rawSel == kFairPlayLocalKeySelector && key->bits == 128U &&
+             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), 128U, &derived)) {
     __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
     key = &derived;
+  } else if (rawSel == kFairPlayStreamingKeySelector && (key->bits == 128U || key->bits == 256U) &&
+             derivedDeviceKey(kFairPlayStreamingKeyLabel, sizeof(kFairPlayStreamingKeyLabel), key->bits, &derived)) {
+    __atomic_fetch_add(&native_aes_fairplay_89c_uses, 1, __ATOMIC_RELAXED);
+    key = &derived;
+  } else if (rawSel != 0U && sel != 0U && localHardwareSelectorsEnabled() &&
+             isLocalHardwareSelector(sel) && deriveLocalHardwareKey(sel, key->bits, &derived)) {
+    __atomic_fetch_add(&native_aes_local_hw_key_uses, 1, __ATOMIC_RELAXED);
+    key = &derived;
   }
-  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
-    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+  if ((key->selector & 0x7fffffffU) != 0U || op > 5U) {
+    if (key->selector) {
+      __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+      __atomic_store_n(&native_aes_last_unsupported_bits, key->bits, __ATOMIC_RELAXED);
+    }
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
-      outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
+      outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return badRequest();
   const uint64_t entered = mach_absolute_time();
   unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
   if (!buffer) return kIOReturnNoMemory;
@@ -241,11 +482,12 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     return result;
   }
   unsigned char chaining[16];
-  memcpy(chaining, iv->bytes, 16);
+  if (iv) memcpy(chaining, iv->bytes, 16);
+  else memset(chaining, 0, 16);
   for (unsigned long long done = 0; done < bytes; ) {
     size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
     if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
+        runAES(buffer, buffer, count, chaining, *key, op) ||
         output->writeBytes(outputOffset + done, buffer, count) != count) {
       result = kIOReturnIOError;
       break;
@@ -253,7 +495,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     done += count;
   }
   if (!result) {
-    memcpy(iv->bytes, chaining, 16);
+    if (iv && (op <= 1U || op == 4U || op == 5U)) memcpy(iv->bytes, chaining, 16);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_bytes, bytes, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);
@@ -274,7 +516,7 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned 
                               IOAESIV *iv, IOAESOperation operation, IOAESKeyData *key,
                               IOAESCompletion callback, void *refcon)
 {
-  if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
+  if (!task || !input || !output || !bytes) return badRequest();
   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
       reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
   IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(
