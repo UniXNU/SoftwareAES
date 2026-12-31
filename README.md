@@ -17,9 +17,9 @@ completed requests, their bytes, and the time spent in them.
 `native_aes_key_queries`, `native_aes_refused_queries`,
 `native_aes_last_refused_query`, `native_aes_unsupported_key`,
 `native_aes_last_unsupported_selector`, `native_aes_last_unsupported_bits`, and
-`native_aes_bad_requests` record per-device `0x8a4`/`0x899`/`0x89c` key
-derivations, optional local hardware selector emulation, refused queries, and
-malformed requests.
+`native_aes_bad_requests` record per-device `0x8a4`/`0x899`/`0x89b`/`0x89c`/
+`0x89d`/`0x8a0`/`0x8a3`/`0xbb8` key derivations, optional local hardware
+selector emulation, refused queries, and malformed requests.
 
 Per-device keys derive from `/chosen/unique-chip-id`, with optional weak-linked
 fallback to persistent AKS identity (`native_aks_device_id()`). Broad local
