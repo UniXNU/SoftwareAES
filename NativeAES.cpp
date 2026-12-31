@@ -43,23 +43,57 @@ __attribute__((weak)) size_t native_aks_device_id(uint8_t *, size_t) { return 0;
 __attribute__((weak)) int native_aes_local_hardware_selectors(void) { return -1; }
 }
 
-// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
-// local state wrapping for /private/var/db/adi and /private/var/db/fpsd; 0x89c: FairPlay Streaming, asked for when Music builds the
-// server playback context of a protected track). On Apple hardware they descend from per-device UID1 (parent
-// 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
-// /chosen/unique-chip-id (or persistent AKS native_aks_device_id when unique-chip-id is absent). Shared GID selectors (such as
-// 0x8a1, parent 1001) and raw hardware keys stay unsupported by default and record native_aes_last_unsupported_selector, unless
-// broad local UID-derived hardware selector emulation is explicitly enabled via native_aes_local_hardware_selectors() or
-// /chosen/fairplay-local-selectors.
-enum : uint32_t {
-  kFairPlayLocalKeySelector = 0x899,
-  kFairPlayStreamingKeySelector = 0x89c,
-  kNonceEntangleSelector = 0x8a4,
+// Per-device UID-parented and FairPlayIOKit wrapped-key selectors:
+//   - 0x8a4: AppleImage4 boot nonce entangling (_darwin_el2_entangle_nonce) and FairPlayIOKit
+//   - 0x899, 0x89b, 0x89c (128/256-bit FairPlay Streaming), 0x89d, 0x8a0, 0x8a3:
+//     FairPlayIOKit local state/seed/SUInfo wrapping (parent UID1 = 0x7d0 / 2000)
+//   - 0xbb8 (3000, 128/256-bit): FairPlayIOKit hardware wrapped-key (LegacySKG / UID-wrapped)
+//     selector used by FairPlayCryptoUtilities (fixes status -22 when hardware SKG/UID is absent)
+// On Apple hardware all eight descend from per-device UID/SKG keys (unknown to Apple servers);
+// non-Apple boards have no hardware UID key, so domain-separated SHA-256 keys are derived from
+// /chosen/unique-chip-id (or persistent AKS native_aks_device_id when unique-chip-id is absent).
+// Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys (1000/1001/2000/2001)
+// stay unsupported by default and record native_aes_last_unsupported_selector, unless broad local
+// UID-derived hardware selector emulation is explicitly enabled via
+// native_aes_local_hardware_selectors() or /chosen/fairplay-local-selectors.
+struct SoftwareKeySelector {
+  uint32_t selector;
+  const char *label;
+  size_t labelBytes;
+  bool isNonce;
+  bool allow256;
+  bool is89c;
 };
-static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
-static const char kFairPlayStreamingKeyLabel[] = "UniXNU software AES key 0x89c";
-static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
+
+static const char kFairPlayKeyLabel899[] = "UniXNU software AES key 0x899";
+static const char kFairPlayKeyLabel89b[] = "UniXNU software AES key 0x89b";
+static const char kFairPlayKeyLabel89c[] = "UniXNU software AES key 0x89c";
+static const char kFairPlayKeyLabel89d[] = "UniXNU software AES key 0x89d";
+static const char kFairPlayKeyLabel8a0[] = "UniXNU software AES key 0x8a0";
+static const char kFairPlayKeyLabel8a3[] = "UniXNU software AES key 0x8a3";
+static const char kNonceKeyLabel8a4[]    = "UniXNU software AES key 0x8a4";
+static const char kFairPlayKeyLabelBb8[] = "UniXNU software AES key 0xbb8";
+
+static const SoftwareKeySelector kSoftwareKeySelectors[] = {
+  { 0x899, kFairPlayKeyLabel899, sizeof(kFairPlayKeyLabel899), false, false, false },
+  { 0x89b, kFairPlayKeyLabel89b, sizeof(kFairPlayKeyLabel89b), false, false, false },
+  { 0x89c, kFairPlayKeyLabel89c, sizeof(kFairPlayKeyLabel89c), false, true,  true  },
+  { 0x89d, kFairPlayKeyLabel89d, sizeof(kFairPlayKeyLabel89d), false, false, false },
+  { 0x8a0, kFairPlayKeyLabel8a0, sizeof(kFairPlayKeyLabel8a0), false, false, false },
+  { 0x8a3, kFairPlayKeyLabel8a3, sizeof(kFairPlayKeyLabel8a3), false, false, false },
+  { 0x8a4, kNonceKeyLabel8a4,    sizeof(kNonceKeyLabel8a4),    true,  false, false },
+  { 0xbb8, kFairPlayKeyLabelBb8, sizeof(kFairPlayKeyLabelBb8), false, true,  false },
+};
+
 static bool gInKnownAnswerTest = false;
+
+static const SoftwareKeySelector *findSoftwareKeySelector(uint32_t selector)
+{
+  for (size_t i = 0; i < sizeof(kSoftwareKeySelectors) / sizeof(kSoftwareKeySelectors[0]); ++i) {
+    if (kSoftwareKeySelectors[i].selector == selector) return &kSoftwareKeySelectors[i];
+  }
+  return nullptr;
+}
 
 static bool readUniqueChipId(uint64_t *chipOut)
 {
@@ -133,7 +167,7 @@ static bool isLocalHardwareSelector(unsigned sel)
 }
 
 // The first bits/8 bytes of SHA-256(label || chip ID) (or SHA-256(label || aksId) if chip ID is absent):
-// 128 bits for 0x899 and 0x8a4, 128 or 256 for 0x89c.
+// 128 bits for 0x899/0x89b/0x89d/0x8a0/0x8a3/0x8a4, 128 or 256 for 0x89c and 0xbb8.
 static bool derivedDeviceKey(const char *label, size_t labelBytes, unsigned bits, IOAESKeyData *out)
 {
   uint64_t chip = 0;
@@ -218,8 +252,7 @@ public:
     const unsigned sel = selector & 0x7fffffffU;
     bool supported = (sel == 0U);
     if (!supported && hasDeviceIdentity()) {
-      if (selector == kFairPlayLocalKeySelector || selector == kFairPlayStreamingKeySelector ||
-          selector == kNonceEntangleSelector) {
+      if (findSoftwareKeySelector(selector) != nullptr) {
         supported = true;
       } else if (localHardwareSelectorsEnabled() && isLocalHardwareSelector(sel)) {
         supported = true;
@@ -440,18 +473,18 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     IOAESKeyData *data;
     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
   } derivedScrubber{&derived};
-  if (rawSel == kNonceEntangleSelector && key->bits == 128U &&
-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), 128U, &derived)) {
-    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
-    key = &derived;
-  } else if (rawSel == kFairPlayLocalKeySelector && key->bits == 128U &&
-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), 128U, &derived)) {
-    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
-    key = &derived;
-  } else if (rawSel == kFairPlayStreamingKeySelector && (key->bits == 128U || key->bits == 256U) &&
-             derivedDeviceKey(kFairPlayStreamingKeyLabel, sizeof(kFairPlayStreamingKeyLabel), key->bits, &derived)) {
-    __atomic_fetch_add(&native_aes_fairplay_89c_uses, 1, __ATOMIC_RELAXED);
-    key = &derived;
+  if (const SoftwareKeySelector *sw = findSoftwareKeySelector(rawSel)) {
+    const bool validBits = (key->bits == 128U) || (sw->allow256 && key->bits == 256U);
+    if (validBits && derivedDeviceKey(sw->label, sw->labelBytes, key->bits, &derived)) {
+      if (sw->isNonce) {
+        __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
+      } else if (sw->is89c) {
+        __atomic_fetch_add(&native_aes_fairplay_89c_uses, 1, __ATOMIC_RELAXED);
+      } else {
+        __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+      }
+      key = &derived;
+    }
   } else if (rawSel != 0U && sel != 0U && localHardwareSelectorsEnabled() &&
              isLocalHardwareSelector(sel) && deriveLocalHardwareKey(sel, key->bits, &derived)) {
     __atomic_fetch_add(&native_aes_local_hw_key_uses, 1, __ATOMIC_RELAXED);

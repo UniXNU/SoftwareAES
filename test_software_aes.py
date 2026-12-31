@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan tests for SoftwareAES: CBC/ECB/CTR, nullable IV, 0x899/0x89c/0x8a4, local selectors, scrubbing & telemetry."""
+"""Host ASan+UBSan tests for SoftwareAES: CBC/ECB/CTR, nullable IV, UID1/0xbb8 selectors, local selectors, scrubbing & telemetry."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -372,15 +372,20 @@ int main() {
                               nullptr, static_cast<IOAESOperation>(6U), &rawKey, nullptr, nullptr) == kIOReturnUnsupported);
   assert(native_aes_unsupported_key == unsupBefore + 1);
 
-  // Per-device 0x899 / 0x89c / 0x8a4 + key scrubbing + refusal telemetry
+  // Per-device UID1 selectors (0x899/0x89b/0x89c/0x89d/0x8a0/0x8a3/0x8a4) and FairPlay 0xbb8 (3000)
+  // + domain separation + key scrubbing + refusal telemetry
   const uint64_t kChip = 0x1122334455667788ULL;
   setChipU64(kChip);
-  assert(provider->isKeySupported(0x899));
-  assert(provider->isKeySupported(0x89c));
-  assert(provider->isKeySupported(0x8a4));
+  const uint32_t kDefaultSelectors[] = {0x899, 0x89b, 0x89c, 0x89d, 0x8a0, 0x8a3, 0x8a4, 0xbb8};
+  for (uint32_t sel : kDefaultSelectors) {
+    assert(provider->isKeySupported(sel));
+  }
   assert(!provider->isKeySupported(0x8a1));
+  assert(!provider->isKeySupported(1000));
+  assert(!provider->isKeySupported(1001));
   assert(!provider->isKeySupported(2000));
-  assert(native_aes_last_refused_query == 2000);
+  assert(!provider->isKeySupported(2001));
+  assert(native_aes_last_refused_query == 2001);
 
   for (unsigned bits : {128u, 256u}) {
     IOAESKeyData k89c = {bits, {}, 0x89c};
@@ -393,6 +398,62 @@ int main() {
     assert(std::memcmp(backBuf, ecbPlain, 64) == 0);
   }
   assert(native_aes_fairplay_89c_uses == 4);
+
+  // FairPlay 0xbb8 (3000): 128-bit and 256-bit CBC/ECB/CTR round-trip + domain separation from 0x899
+  unsigned char ct899[64], ctBb8_128[64], ctBb8_256[64], ct89d[64];
+  IOAESKeyData k899 = {128, {}, 0x899};
+  assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), ct899, kernel_task, 64,
+                              nullptr, IOAESEncrypt, &k899, nullptr, nullptr) == kIOReturnSuccess);
+  const uint32_t fpUsesBeforeBb8 = native_aes_fairplay_key_uses;
+  for (unsigned bits : {128u, 256u}) {
+    IOAESKeyData kBb8 = {bits, {}, 0xbb8};
+    unsigned char *dst = (bits == 128u) ? ctBb8_128 : ctBb8_256;
+    size_t clears = gCcClearKeyDataCount;
+    assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), dst, kernel_task, 64,
+                                nullptr, IOAESEncrypt, &kBb8, nullptr, nullptr) == kIOReturnSuccess);
+    assert(gCcClearKeyDataCount > clears);
+    assert(provider->performAES(dst, backBuf, kernel_task, 64,
+                                nullptr, IOAESDecrypt, &kBb8, nullptr, nullptr) == kIOReturnSuccess);
+    assert(std::memcmp(backBuf, ecbPlain, 64) == 0);
+    // Also exercise ECB decrypt/encrypt (ops 2/3) used by FairPlayCryptoUtilities
+    assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), outBuf, kernel_task, 64,
+                                nullptr, static_cast<IOAESOperation>(2U), &kBb8, nullptr, nullptr) == kIOReturnSuccess);
+    assert(provider->performAES(outBuf, backBuf, kernel_task, 64,
+                                nullptr, static_cast<IOAESOperation>(3U), &kBb8, nullptr, nullptr) == kIOReturnSuccess);
+    assert(std::memcmp(backBuf, ecbPlain, 64) == 0);
+  }
+  assert(native_aes_fairplay_key_uses == fpUsesBeforeBb8 + 8);
+  assert(std::memcmp(ctBb8_128, ct899, 64) != 0);
+  assert(std::memcmp(ctBb8_128, ctBb8_256, 64) != 0);
+  // 192-bit 0xbb8 is rejected while local hardware selectors remain disabled
+  IOAESKeyData kBb8BadBits = {192, {}, 0xbb8};
+  assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), outBuf, kernel_task, 64,
+                              nullptr, IOAESEncrypt, &kBb8BadBits, nullptr, nullptr) == kIOReturnUnsupported);
+  assert(native_aes_last_unsupported_selector == 0xbb8);
+  assert(native_aes_last_unsupported_bits == 192);
+
+  // Per-device UID1 selectors 0x89b / 0x89d / 0x8a0 / 0x8a3: 128-bit round-trip, 256-bit refused, domain-separated
+  for (uint32_t sel : {0x89bu, 0x89du, 0x8a0u, 0x8a3u}) {
+    IOAESKeyData k128 = {128, {}, sel};
+    unsigned char *dst = (sel == 0x89du) ? ct89d : outBuf;
+    assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), dst, kernel_task, 64,
+                                nullptr, IOAESEncrypt, &k128, nullptr, nullptr) == kIOReturnSuccess);
+    assert(provider->performAES(dst, backBuf, kernel_task, 64,
+                                nullptr, IOAESDecrypt, &k128, nullptr, nullptr) == kIOReturnSuccess);
+    assert(std::memcmp(backBuf, ecbPlain, 64) == 0);
+    IOAESKeyData k256 = {256, {}, sel};
+    assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), outBuf, kernel_task, 64,
+                                nullptr, IOAESEncrypt, &k256, nullptr, nullptr) == kIOReturnUnsupported);
+  }
+  assert(std::memcmp(ct89d, ct899, 64) != 0);
+  assert(std::memcmp(ct89d, ctBb8_128, 64) != 0);
+
+  // Shared GID1 selector 0x8a1 and raw hardware keys stay refused by default
+  for (uint32_t refusedSel : {0x8a1u, 1000u, 1001u, 2000u, 2001u}) {
+    IOAESKeyData kRef = {128, {}, refusedSel};
+    assert(provider->performAES(const_cast<unsigned char *>(ecbPlain), outBuf, kernel_task, 64,
+                                nullptr, IOAESEncrypt, &kRef, nullptr, nullptr) == kIOReturnUnsupported);
+  }
 
   // /chosen/fairplay-local-selectors enables broad local hardware selector range while preserving refusal outside range
   gFairPlayLocalFlag = {1};
@@ -462,8 +523,13 @@ int main() {
   assert(native_aes_registered == 1);
 
   assert(provider->isKeySupported(0x899));
+  assert(provider->isKeySupported(0x89b));
   assert(provider->isKeySupported(0x89c));
+  assert(provider->isKeySupported(0x89d));
+  assert(provider->isKeySupported(0x8a0));
+  assert(provider->isKeySupported(0x8a3));
   assert(provider->isKeySupported(0x8a4));
+  assert(provider->isKeySupported(0xbb8));
   assert(provider->isKeySupported(2000));
   assert(provider->isKeySupported(3101));
   assert(!provider->isKeySupported(9999));
@@ -502,7 +568,12 @@ int main() {
   // When AKS is disabled and chip-id absent, keys must be refused
   gAksEnabled = false;
   assert(!provider->isKeySupported(0x89c));
+  assert(!provider->isKeySupported(0x89d));
+  assert(!provider->isKeySupported(0xbb8));
   assert(!provider->isKeySupported(2000));
+  IOAESKeyData kBb8NoId = {128, {}, 0xbb8};
+  assert(provider->performAES(const_cast<unsigned char *>(plain), c2, kernel_task, 32,
+                              nullptr, IOAESEncrypt, &kBb8NoId, nullptr, nullptr) == kIOReturnUnsupported);
   assert(provider->performAES(const_cast<unsigned char *>(plain), c2, kernel_task, 32,
                               nullptr, IOAESEncrypt, &k2000, nullptr, nullptr) == kIOReturnUnsupported);
 
